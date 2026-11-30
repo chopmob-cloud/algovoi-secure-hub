@@ -336,3 +336,11 @@ Do not use reconciliation to override a broken HMAC chain or mismatched anchor; 
 python -m pytest tests/test_substrate_registry.py -q --confcutdir=tests
 python scripts/acceptance.py
 ```
+
+## Related
+
+<!-- related:begin -->
+- [`algovoi-agent-guard`](https://github.com/chopmob-cloud/algovoi-agent-guard): human-signed spend mandates with offline-verifiable receipts
+- [`algovoi-agent-guard-ts`](https://github.com/chopmob-cloud/algovoi-agent-guard-ts): the TypeScript port, byte-conformant with the frozen L1 vectors
+- [`algovoi-platform`](https://github.com/chopmob-cloud/algovoi-platform): the payment rails and verifiable compliance estate
+<!-- related:end -->
