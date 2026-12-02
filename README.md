@@ -4,6 +4,8 @@
 
 AlgoVoi Secure Hub is a self-hosted, substrate-neutral security and trust hub. It provides issuer trust distribution, service/add-on registration, health posture, policy and attestor coordination, and a durable HMAC-chained audit log. It does not replace the canonical evidence, settlement, compliance, or payment contracts owned by the security applications that bolt into it.
 
+**Version 0.3.7**
+
 ## What it does
 
 - **Issuer trust registry:** one source of truth for issuer DID → Falcon-1024 public key mappings.
@@ -32,7 +34,7 @@ The panel is server-side rendered — no build step, no external assets, no CDN.
 Every dependency resolves from public indexes, so a plain install works:
 
 ```bash
-pip install algovoi-secure-hub        # once published to an index
+pip install algovoi-secure-hub
 # or, from a checkout:
 pip install -e .
 ```
