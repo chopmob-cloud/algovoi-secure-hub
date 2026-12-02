@@ -4,7 +4,7 @@
 
 AlgoVoi Secure Hub is a self-hosted, substrate-neutral security and trust hub. It provides issuer trust distribution, service/add-on registration, health posture, policy and attestor coordination, and a durable HMAC-chained audit log. It does not replace the canonical evidence, settlement, compliance, or payment contracts owned by the security applications that bolt into it.
 
-**Version 0.3.7**
+**Version 0.3.8**
 
 ## What it does
 

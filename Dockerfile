@@ -13,7 +13,7 @@ FROM python:3.11-slim
 LABEL org.opencontainers.image.title="AlgoVoi Secure Hub"
 LABEL org.opencontainers.image.description="Issuer-trust hub + service bridge for the substrate-2 federation and ZK-proof services."
 LABEL org.opencontainers.image.vendor="AlgoVoi"
-LABEL org.opencontainers.image.version="0.3.7"
+LABEL org.opencontainers.image.version="0.3.8"
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 

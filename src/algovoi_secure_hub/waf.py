@@ -5,7 +5,7 @@ Stateless request inspection that runs after the Edge layer and before the
 authentication gate. Scans:
 
   * URL path and query string (every request)
-  * JSON / text request body (POST, PUT, PATCH only, up to AHUB_WAF_MAX_BODY)
+  * JSON / text request body (every method, up to AHUB_WAF_MAX_BODY; non-identity Content-Encoding refused)
   * A2A JSON-RPC envelopes through the full algovoi-waf contract (opt-in,
     AHUB_WAF_A2A=1): NFKC-folded injection screening, indirect carriers,
     dict-key walk, method allowlist, schema and payment binding
@@ -90,7 +90,7 @@ def _a2a_screen(body_bytes: bytes) -> tuple[str, str] | None:
     """Deep-gate an A2A JSON-RPC body.  Returns (reject_code, detail) or None.
 
     Detection is content-sniffed, not Content-Type-scoped: with the flag on,
-    every bounded POST/PUT/PATCH body is parsed.  Any dict with a 'jsonrpc',
+    every bounded request body (any method) is parsed.  Any dict with a 'jsonrpc',
     'params' or 'method' member, or a dict-valued 'message' member (the A2A
     REST binding), is gated; a batch array is
     gated when any member so presents, and every member is then checked
@@ -161,7 +161,7 @@ _r("cmdi-02", "Backtick command substitution", r"`[^`]{1,200}`")
 _r("cmdi-03", "$(…) command substitution", r"\$\([^)]{1,200}\)")
 
 # Path traversal
-_r("pt-01", "Directory traversal (../ sequences)", r"(?:\.\./|\.\.\\ )+")
+_r("pt-01", "Directory traversal (../ or backslash)", r"(?:\.\./|\.\.\\)+")
 _r("pt-02", "Percent-encoded traversal", r"%2e%2e[%/\\]")
 
 # SSRF (supplement schema-level guard in schemas.py / service.py)
@@ -209,6 +209,35 @@ def _first_hit(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _decode_body(body_bytes: bytes) -> str:
+    """Decode a request body for the raw catalogue, detecting the encoding the
+    way json.loads does (BOM first, then the RFC 4627 null-byte pattern).  A
+    UTF-16/32 body must not evade the catalogue by being mangled through a
+    utf-8 replace decode."""
+    b = body_bytes
+    if b.startswith(b"\xef\xbb\xbf"):
+        return b.decode("utf-8-sig", errors="replace")
+    if b.startswith(b"\xff\xfe\x00\x00"):
+        return b.decode("utf-32-le", errors="replace")
+    if b.startswith(b"\x00\x00\xfe\xff"):
+        return b.decode("utf-32-be", errors="replace")
+    if b.startswith(b"\xff\xfe"):
+        return b.decode("utf-16-le", errors="replace")
+    if b.startswith(b"\xfe\xff"):
+        return b.decode("utf-16-be", errors="replace")
+    if len(b) >= 4:
+        n0, n1, n2, n3 = b[0], b[1], b[2], b[3]
+        if n0 == 0 and n1 == 0 and n2 == 0 and n3 != 0:
+            return b.decode("utf-32-be", errors="replace")
+        if n0 != 0 and n1 == 0 and n2 == 0 and n3 == 0:
+            return b.decode("utf-32-le", errors="replace")
+        if n0 == 0 and n1 != 0 and n2 == 0 and n3 != 0:
+            return b.decode("utf-16-be", errors="replace")
+        if n0 != 0 and n1 == 0 and n2 != 0 and n3 == 0:
+            return b.decode("utf-16-le", errors="replace")
+    return b.decode("utf-8", errors="replace")
+
+
 async def waf_middleware(request, call_next):
     """ASGI middleware: scan path+query then (optionally) body for attack signatures."""
     if not WAF_ENABLED:
@@ -226,47 +255,53 @@ async def waf_middleware(request, call_next):
         from starlette.responses import Response
         return Response(status_code=400, content="request blocked by WAF")
 
-    # 2. Request body — JSON / text / form POST|PUT|PATCH only, bounded to _MAX_BODY.
-    #    With the A2A deep gate on, every bounded body is read and content-sniffed
-    #    regardless of Content-Type (the header is attacker-controlled).
-    if request.method.upper() in ("POST", "PUT", "PATCH"):
-        ct = request.headers.get("content-type", "").lower()
-        raw_scannable = ("application/json" in ct or ct.startswith("text/")
-                         or "application/x-www-form-urlencoded" in ct
-                         or "multipart/form-data" in ct)
-        if raw_scannable or _A2A_ENABLED:
-            # Bounded streaming read: the cap is enforced during the read, so
-            # an oversized body (including chunked, without Content-Length)
-            # cannot exhaust memory before the 413.
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > _MAX_BODY:
-                    _STATS["blocked_oversized"] += 1
-                    from starlette.responses import Response
-                    return Response(status_code=413, content="request body exceeds WAF limit")
-                chunks.append(chunk)
-            body_bytes = b"".join(chunks)
-            request._body = body_bytes  # downstream handlers re-read via body()
-            if raw_scannable:
-                body_text = body_bytes.decode("utf-8", errors="replace")
-                hit = _first_hit(body_text)
-                if hit:
-                    _STATS["blocked_body"] += 1
-                    _STATS[f"rule_{hit[0]}"] += 1
-                    from starlette.responses import Response
-                    return Response(status_code=400, content="request blocked by WAF")
+    # 2. Request body — scanned for EVERY method (a GET or DELETE can carry
+    #    a body), bounded to _MAX_BODY.  The cap is enforced mid-read: chunked
+    #    bodies without Content-Length must not buffer past the bound.
+    #    Non-identity Content-Encoding is refused fail-closed: the catalogue
+    #    cannot see through compression, so a compressed body must not bypass it.
+    ce = request.headers.get("content-encoding", "").strip().lower()
+    if ce and ce != "identity":
+        _STATS["blocked_encoding"] += 1
+        from starlette.responses import Response
+        return Response(status_code=400, content="request blocked by WAF (unsupported Content-Encoding)")
+    ct = request.headers.get("content-type", "").lower()
+    raw_scannable = ("application/json" in ct or ct.startswith("text/")
+                     or "application/x-www-form-urlencoded" in ct
+                     or "multipart/form-data" in ct)
+    if raw_scannable or _A2A_ENABLED:
+        # Bounded streaming read: the cap is enforced during the read, so
+        # an oversized body (including chunked, without Content-Length)
+        # cannot exhaust memory before the 413.
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > _MAX_BODY:
+                _STATS["blocked_oversized"] += 1
+                from starlette.responses import Response
+                return Response(status_code=413, content="request body exceeds WAF limit")
+            chunks.append(chunk)
+        body_bytes = b"".join(chunks)
+        request._body = body_bytes  # downstream handlers re-read via body()
+        if raw_scannable:
+            body_text = _decode_body(body_bytes)
+            hit = _first_hit(body_text)
+            if hit:
+                _STATS["blocked_body"] += 1
+                _STATS[f"rule_{hit[0]}"] += 1
+                from starlette.responses import Response
+                return Response(status_code=400, content="request blocked by WAF")
 
-            # 3. A2A deep gate — content-sniffed, any bounded body when enabled
-            if _A2A_ENABLED:
-                verdict = _a2a_screen(body_bytes)
-                if verdict is not None:
-                    _STATS["blocked_a2a"] += 1
-                    _STATS[f"a2a_{verdict[0]}"] += 1
-                    from starlette.responses import Response
-                    return Response(status_code=400,
-                                    content=f"request blocked by WAF ({verdict[0]})")
+        # 3. A2A deep gate — content-sniffed, any bounded body when enabled
+        if _A2A_ENABLED:
+            verdict = _a2a_screen(body_bytes)
+            if verdict is not None:
+                _STATS["blocked_a2a"] += 1
+                _STATS[f"a2a_{verdict[0]}"] += 1
+                from starlette.responses import Response
+                return Response(status_code=400,
+                                content=f"request blocked by WAF ({verdict[0]})")
 
     _STATS["allowed"] += 1
     return await call_next(request)
