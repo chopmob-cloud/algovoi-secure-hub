@@ -6,6 +6,9 @@ authentication gate. Scans:
 
   * URL path and query string (every request)
   * JSON / text request body (POST, PUT, PATCH only, up to AHUB_WAF_MAX_BODY)
+  * A2A JSON-RPC envelopes through the full algovoi-waf contract (opt-in,
+    AHUB_WAF_A2A=1): NFKC-folded injection screening, indirect carriers,
+    dict-key walk, method allowlist, schema and payment binding
 
 Rule catalogue:
   sqli-*   SQL injection (UNION SELECT, stacked queries, Boolean probes)
@@ -16,12 +19,15 @@ Rule catalogue:
   pi-*     Prompt injection (ignore-prior-instructions, [SYSTEM] tags, LLM jailbreaks)
 
 Enable with AHUB_WAF_ENABLED=1.  The WAF is disabled by default so existing
-deployments are unaffected.
+deployments are unaffected.  AHUB_WAF_A2A=1 additionally deep-gates A2A
+JSON-RPC bodies with algovoi_waf.gate_message; it requires the algovoi-waf
+package (extra: algovoi-secure-hub[a2a]) and refuses to load without it.
 
 Stats are exposed via the admin-gated GET /v1/waf/stats endpoint in service.py.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections import defaultdict
@@ -35,6 +41,98 @@ if not (1 <= _MAX_BODY <= 64 * 1024 * 1024):
     raise RuntimeError(
         f"AHUB_WAF_MAX_BODY must be between 1 and {64 * 1024 * 1024} bytes (64 MiB)"
     )
+
+# ── A2A deep gate (optional algovoi-waf integration) ──────────────────────────
+# A2A JSON-RPC envelopes get the full algovoi_waf.gate_message contract on top
+# of the raw catalogue above: NFKC-folded injection screening, indirect
+# carriers (tool results, descriptions), dict-key walk, method allowlist,
+# schema and payment binding.  Opt-in, disabled by default.
+_A2A_ENABLED: bool = os.environ.get("AHUB_WAF_A2A", "").strip().lower() not in (
+    "", "0", "false", "no"
+)
+_A2A_MOD: Any = None
+
+
+def _a2a_module() -> Any:
+    """Lazy-load algovoi_waf; fail closed when the flag is set without it."""
+    global _A2A_MOD
+    if _A2A_MOD is None:
+        try:
+            import algovoi_waf
+        except ImportError as exc:
+            raise RuntimeError(
+                "AHUB_WAF_A2A=1 requires the algovoi-waf package; "
+                "install algovoi-secure-hub[a2a]"
+            ) from exc
+        _A2A_MOD = algovoi_waf
+    return _A2A_MOD
+
+
+if _A2A_ENABLED and not WAF_ENABLED:
+    raise RuntimeError("AHUB_WAF_A2A=1 requires AHUB_WAF_ENABLED=1")
+if _A2A_ENABLED:
+    _a2a_module()
+
+
+def _presents_rpc(d: Any) -> bool:
+    # Maximal fail-closed trigger: any dict carrying a 'jsonrpc', 'params'
+    # or 'method' member, or a dict-valued 'message' member (the A2A REST
+    # binding), presents. The hub's own bodies carry none of these fields
+    # (grep over service.py: zero hits for each), so there is no false
+    # positive surface on current hub routes. The flag is opt-in and the
+    # README documents that any presenting body is held to the allowlist.
+    return isinstance(d, dict) and (
+        "jsonrpc" in d or "params" in d or "method" in d
+        or isinstance(d.get("message"), dict))
+
+
+def _a2a_screen(body_bytes: bytes) -> tuple[str, str] | None:
+    """Deep-gate an A2A JSON-RPC body.  Returns (reject_code, detail) or None.
+
+    Detection is content-sniffed, not Content-Type-scoped: with the flag on,
+    every bounded POST/PUT/PATCH body is parsed.  Any dict with a 'jsonrpc',
+    'params' or 'method' member, or a dict-valued 'message' member (the A2A
+    REST binding), is gated; a batch array is
+    gated when any member so presents, and every member is then checked
+    (a non-object member is REJECT_SCHEMA).  A JSON-shaped body (leading
+    '{' or '[' after whitespace and a UTF-8 BOM) that fails to parse is
+    REJECT_SCHEMA, so no downstream parser can be more lenient than the
+    gate.  Other bodies (the hub's own API shapes, forms, text) pass to
+    the raw catalogue alone.
+    """
+    try:
+        body = json.loads(body_bytes)
+    except (ValueError, RecursionError):
+        stripped = body_bytes.lstrip(b"\xef\xbb\xbf \t\r\n\x0b\x0c")
+        if stripped[:1] in (b"{", b"[") or body_bytes[:2] in (
+                b"\xff\xfe", b"\xfe\xff") or body_bytes[:4] == b"\x00\x00\xfe\xff":
+            return "REJECT_SCHEMA", "JSON-shaped body failed to parse"
+        return None
+    envelopes: list[Any]
+    if isinstance(body, dict):
+        if not _presents_rpc(body):
+            return None
+        envelopes = [body]
+    elif isinstance(body, list):
+        if not any(_presents_rpc(m) for m in body):
+            return None
+        envelopes = body
+    else:
+        return None
+    try:
+        mod = _a2a_module()
+    except Exception:  # fail closed and counted, never an uncounted 500
+        return "REJECT_SCHEMA", "A2A guard unavailable"
+    for message in envelopes:
+        if not isinstance(message, dict):
+            return "REJECT_SCHEMA", "batch member is not a JSON object"
+        try:
+            mod.gate_message(message, mod.DEFAULT_PROFILE)
+        except mod.FirewallError as exc:
+            return exc.code, exc.detail
+        except Exception:  # fail closed and counted, never an uncounted 500
+            return "REJECT_SCHEMA", "A2A guard raised an unexpected error"
+    return None
 
 # ── Pattern catalogue ─────────────────────────────────────────────────────────
 # Each entry: (rule_id, description, compiled_pattern)
@@ -88,7 +186,19 @@ def waf_stats() -> dict[str, Any]:
         "max_body_bytes": _MAX_BODY,
         "rules": [{"id": rid, "desc": desc} for rid, desc, _ in _RULES],
         "counters": dict(_STATS),
+        "a2a_enabled": _A2A_ENABLED,
+        "a2a_available": _A2A_MOD is not None,
+        "a2a_profile_ref": _a2a_profile_ref(),
     }
+
+
+def _a2a_profile_ref() -> str | None:
+    if _A2A_MOD is None:
+        return None
+    try:
+        return _A2A_MOD.profile_ref()
+    except Exception:  # stats must never 500 on a guard-side failure
+        return "unknown"
 
 
 def _first_hit(text: str) -> tuple[str, str] | None:
@@ -116,24 +226,47 @@ async def waf_middleware(request, call_next):
         from starlette.responses import Response
         return Response(status_code=400, content="request blocked by WAF")
 
-    # 2. Request body — JSON / text / form POST|PUT|PATCH only, bounded to _MAX_BODY
+    # 2. Request body — JSON / text / form POST|PUT|PATCH only, bounded to _MAX_BODY.
+    #    With the A2A deep gate on, every bounded body is read and content-sniffed
+    #    regardless of Content-Type (the header is attacker-controlled).
     if request.method.upper() in ("POST", "PUT", "PATCH"):
         ct = request.headers.get("content-type", "").lower()
-        if ("application/json" in ct or ct.startswith("text/")
-                or "application/x-www-form-urlencoded" in ct
-                or "multipart/form-data" in ct):
-            body_bytes = await request.body()
-            if len(body_bytes) > _MAX_BODY:
-                _STATS["blocked_oversized"] += 1
-                from starlette.responses import Response
-                return Response(status_code=413, content="request body exceeds WAF limit")
-            body_text = body_bytes.decode("utf-8", errors="replace")
-            hit = _first_hit(body_text)
-            if hit:
-                _STATS["blocked_body"] += 1
-                _STATS[f"rule_{hit[0]}"] += 1
-                from starlette.responses import Response
-                return Response(status_code=400, content="request blocked by WAF")
+        raw_scannable = ("application/json" in ct or ct.startswith("text/")
+                         or "application/x-www-form-urlencoded" in ct
+                         or "multipart/form-data" in ct)
+        if raw_scannable or _A2A_ENABLED:
+            # Bounded streaming read: the cap is enforced during the read, so
+            # an oversized body (including chunked, without Content-Length)
+            # cannot exhaust memory before the 413.
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > _MAX_BODY:
+                    _STATS["blocked_oversized"] += 1
+                    from starlette.responses import Response
+                    return Response(status_code=413, content="request body exceeds WAF limit")
+                chunks.append(chunk)
+            body_bytes = b"".join(chunks)
+            request._body = body_bytes  # downstream handlers re-read via body()
+            if raw_scannable:
+                body_text = body_bytes.decode("utf-8", errors="replace")
+                hit = _first_hit(body_text)
+                if hit:
+                    _STATS["blocked_body"] += 1
+                    _STATS[f"rule_{hit[0]}"] += 1
+                    from starlette.responses import Response
+                    return Response(status_code=400, content="request blocked by WAF")
+
+            # 3. A2A deep gate — content-sniffed, any bounded body when enabled
+            if _A2A_ENABLED:
+                verdict = _a2a_screen(body_bytes)
+                if verdict is not None:
+                    _STATS["blocked_a2a"] += 1
+                    _STATS[f"a2a_{verdict[0]}"] += 1
+                    from starlette.responses import Response
+                    return Response(status_code=400,
+                                    content=f"request blocked by WAF ({verdict[0]})")
 
     _STATS["allowed"] += 1
     return await call_next(request)
