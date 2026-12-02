@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "algovoi-secure-hub"
-version = "0.3.7"
+version = "0.3.8"
 description = "Lean AlgoVoi Secure Hub — web control panel + issuer-trust hub + service & policy bridge + keystone attestor trust for the federation and ZK-proof services."
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -314,12 +314,13 @@ def test_a2a_method_without_envelope_fields_gated(a2a_client):
     assert "request blocked by WAF" in r.text
 
 
-def test_delete_verb_outside_deep_gate(a2a_client):
-    """Claude r3-F2: verb scope is POST/PUT/PATCH, matching the raw layer;
-    A2A JSON-RPC is POST-only. Pinned as deliberate, not silently assumed."""
+def test_delete_body_screened(a2a_client):
+    """HUB-METHOD (0.3.8): every method's body is screened, DELETE included.
+    Supersedes the r3-F2 POST/PUT/PATCH-only verb scope: a DELETE can carry a
+    body, so it must not bypass the catalogue or the A2A deep gate."""
     r = a2a_client.request("DELETE", "/v1/a2a", json=_envelope(FULLWIDTH))
-    assert r.status_code != 400  # login gate 401 or routing 404/405, never a WAF block
-    assert "blocked by WAF" not in r.text
+    assert r.status_code == 400
+    assert waf._STATS["blocked_a2a"] == 1
 
 
 def test_bracket_text_fail_closed(a2a_client):
