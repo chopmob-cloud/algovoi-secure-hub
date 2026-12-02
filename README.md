@@ -93,6 +93,17 @@ Blocked requests receive **400**. Oversized bodies (default 1 MiB, override with
 
 Stats: `GET /v1/waf/stats` (admin bearer required).
 
+#### A2A deep gate (`AHUB_WAF_A2A=1`)
+
+Opt-in second pass for A2A bodies: any JSON dict carrying a `jsonrpc`, `params` or `method` member, or a dict-valued `message` member (the A2A HTTP+JSON REST binding), including batch arrays. Requires `AHUB_WAF_ENABLED=1` and refuses to load otherwise. It runs the published **`algovoi-waf`** contract (`gate_message`, pinned profile `algovoi-waf-v1`) on top of the raw catalogue: NFKC-folded injection screening, indirect carriers (tool results, descriptions), dict-key walk, method allowlist, schema and payment binding. Detection is content-sniffed, so a misleading Content-Type cannot skip it, and a JSON-shaped body that fails to parse is refused. The hub's own API bodies are not A2A envelopes and are never deep-gated. The flag is A2A-specific: with it on, any presenting body (including other JSON-RPC protocols) is held to the A2A method allowlist. Screening covers the top-level JSON document on POST/PUT/PATCH (the verbs the raw layer covers); nested wrappers, multipart parts and other verbs are not unwrapped, and every such body is subject to `AHUB_WAF_MAX_BODY` (413 above it), including non-JSON uploads.
+
+```bash
+pip install algovoi-secure-hub[a2a]   # adds algovoi-waf>=0.3.1
+export AHUB_WAF_ENABLED=1 AHUB_WAF_A2A=1
+```
+
+A flagged deployment without the package refuses to load (fail closed). Deep-gate blocks return **400** with the stable reject code, e.g. `request blocked by WAF (REJECT_PROMPT_INJECTION)`. `GET /v1/waf/stats` reports `a2a_enabled`, `a2a_available` and the pinned `a2a_profile_ref`.
+
 ### Guard (`AHUB_GUARD_ENABLED=1`)
 
 Runtime anomaly detection with a per-tenant EWMA baseline and a circuit breaker.
@@ -295,6 +306,7 @@ The returned `kid` is `SHA-256(public_key_bytes)[:16]`, computed by the hub — 
 | `AHUB_EDGE_GEO_BLOCK` | Edge: comma-separated ISO country codes to block |
 | `AHUB_WAF_ENABLED` | WAF: set to `1` to enable |
 | `AHUB_WAF_MAX_BODY` | WAF: maximum inspected body size in bytes (default 1048576) |
+| `AHUB_WAF_A2A` | WAF: set to `1` to deep-gate A2A JSON-RPC bodies with `algovoi-waf` (requires `AHUB_WAF_ENABLED=1` and the `[a2a]` extra; fails closed without either) |
 | `AHUB_GUARD_ENABLED` | Guard: set to `1` to enable |
 | `AHUB_GUARD_ANOMALY_FACTOR` | Guard: σ multiplier for anomaly threshold (default 5.0) |
 | `AHUB_GUARD_CIRCUIT_TRIP` | Guard: anomaly hits before circuit opens (default 5) |

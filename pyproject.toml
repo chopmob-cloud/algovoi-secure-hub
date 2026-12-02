@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "algovoi-secure-hub"
-version = "0.3.6"
+version = "0.3.7"
 description = "Lean AlgoVoi Secure Hub — web control panel + issuer-trust hub + service & policy bridge + keystone attestor trust for the federation and ZK-proof services."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -31,6 +31,10 @@ serve = [
     "python-multipart>=0.0.9,<1.0",
 ]
 postgres = ["psycopg[binary]>=3.1"]
+# A2A deep gate in the WAF layer (AHUB_WAF_A2A=1).  Optional: a plain install
+# keeps the raw pattern catalogue only; the flagged deployment fails closed
+# without this package.
+a2a = ["algovoi-waf>=0.3.1,<0.4"]
 dev = [
     "fastapi>=0.111,<1.0",
     "pydantic>=2.7,<3.0",
